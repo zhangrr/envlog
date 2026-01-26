@@ -1,0 +1,99 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  labels:
+    k8s-app: envlog
+    kubernetes.io/cluster-service: "true"
+  name: envlog
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels:
+      k8s-app: envlog
+  template:
+    metadata:
+      labels:
+        k8s-app: envlog
+        kubernetes.io/cluster-service: "true"
+    spec:
+      containers:
+        - name: envlog
+          image: xxx.xxx.xxx/envlog:latest
+          imagePullPolicy: Always
+          env:
+            - name: RUNTIME_TYPE
+              value: containerd
+            - name: LOGGING_OUTPUT
+              value: elasticsearch
+            - name: ELASTICSEARCH_HOST
+              value: "192.168.1.190"
+            - name: ELASTICSEARCH_PORT
+              value: "9200"
+            - name: HOST_PATH_PREFIX
+              value: "/host"
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: spec.nodeName
+          resources:
+            limits:
+              cpu: "1"
+              memory: 1000Mi
+            requests:
+              cpu: 50m
+              memory: 100Mi
+          securityContext:
+            privileged: true
+            capabilities:
+              add:
+                - SYS_ADMIN
+          volumeMounts:
+            - name: host-root
+              mountPath: /host
+              readOnly: true
+            - name: containersock
+              mountPath: /var/run/containerd/containerd.sock
+            - name: sock
+              mountPath: /var/run/docker.sock
+            - name: var-log-contaienrs
+              mountPath: /var/log/containers
+            - name: var-log-pods
+              mountPath: /var/log/pods
+            - name: var-lib-filebeat
+              mountPath: /var/lib/filebeat
+            - name: var-log-filebeat
+              mountPath: /var/log/filebeat
+      restartPolicy: Always
+      tolerations:
+        - effect: NoSchedule
+          operator: Exists
+      volumes:
+        - name: host-root
+          hostPath:
+            path: /
+            type: ""
+        - name: containersock
+          hostPath:
+            path: /var/run/containerd/containerd.sock
+            type: ""
+        - name: sock
+          hostPath:
+            path: /var/run/docker.sock
+            type: ""
+        - name: var-log-contaienrs
+          hostPath:
+            path: /var/log/containers
+            type: ""
+        - name: var-log-pods
+          hostPath:
+            path: /var/log/pods
+            type: ""
+        - name: var-lib-filebeat
+          hostPath:
+            path: /var/lib/filebeat
+            type: DirectoryOrCreate
+        - name: var-log-filebeat
+          hostPath:
+            path: /var/log/filebeat
+            type: DirectoryOrCreate
