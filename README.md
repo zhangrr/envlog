@@ -23,12 +23,12 @@ EnvLog
 ## 🚀 快速开始
 ### 软件最大优势
 #### 采集容器内自定义文件
-阿里的SLS有个最大的优势，可以在Deployment中宣告pod容器内的文件路径，然后就会自动采集。
-Docker引擎可以很容易搜索到路径，Containerd比较费劲。
-但这也是最吸引人的特性，如果只采集stdout，那随便什么软件loki、filebeat都可以，就没什么吸引力
-这个困扰了很多年，终于在AI的加持下实现了：
+- 阿里的SLS有个最大的优势，可以在Deployment中宣告pod容器内的文件路径，然后就会自动采集。
+- Docker引擎可以很容易搜索pod路径，Containerd做起来比较费劲。
+- 但这也是最吸引人的特性，如果只采集stdout，那随便什么软件loki、filebeat都可以，就没什么吸引力。
+- 这个困扰了我很多年，终于在AI的加持下实现了：
 
-例如我们咬采集 Pod 内的文件 `/tmp/logtest.log`：
+例如我们要采集 Pod 内的文件 `/tmp/logtest.log`：
 ```yaml
     - env:
       - name: envlog_ngtest
