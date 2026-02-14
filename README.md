@@ -21,12 +21,29 @@ EnvLog
 | Redis         | 推荐 6.x ➕     |
 
 ## 🚀 快速开始
+### 软件最大优势
+#### 采集容器内自定义文件
+阿里的SLS有个最大的优势，可以在Deployment中宣告pod容器内的文件路径，然后就会自动采集。
+Docker引擎可以很容易搜索到路径，Containerd比较费劲。
+但这也是最吸引人的特性，如果只采集stdout，那随便什么软件loki、filebeat都可以，就没什么吸引力
+这个困扰了很多年，终于在AI的加持下实现了：
+
+例如我们咬采集 Pod 内的文件 `/tmp/logtest.log`：
+```yaml
+    - env:
+      - name: envlog_ngtest
+        value: "/tmp/logtest.log"
+```
+该模式会尝试将容器内路径映射到宿主机路径（优先使用 volume mount，其次使用容器 overlay upperdir），并生成对应的 Filebeat `paths`。
+然后发往ES、Kafka比较好，本软件优化了ES的字段，去掉了多余的字段，也便于阅读。
+这也是本软件最大的特色！
+
 ### 确定参数配置
 - LOG_PREFIX：日志前缀标识, 默认是envlog, 支持自定义
 - LOG_BASE_DIR：日志存储目录（挂载到EnvLog容器内的路径），默认 `/var/log/containers`，缺省不用动
   - LOG_BASE_DIR 用来告诉 EnvLog “容器 stdout/stderr 日志文件在容器内哪个目录”，默认是 /var/log/containers。
   - 用途：当业务 Pod 里配置 envlog_xxx=stdout/stderr 时，把日志文件名模式（如 pod_ns_container-*.log）拼到 LOG_BASE_DIR 下生成 Filebeat 的 paths 进行采集。
-- RUNTIME_TYPE：运行时类型，支持`docker` `containerd`
+- RUNTIME_TYPE：运行时类型，支持`docker` `containerd`，必选
 - LOGGING_OUTPUT：日志输出类型，支持主流的`kafka` `elasticsearch` `redis` `file`等
 - HOST_PATH_PREFIX：宿主机路径前缀（可选）。当采集容器内自定义文件路径时，用于将宿主机绝对路径映射为容器内可访问路径，例如挂载宿主机根目录到 `/host` 则设置为 `/host`。
 
@@ -104,9 +121,9 @@ kubectl apply -f ./deploy/kubernetes/envlog.yaml
 #### 采集容器内自定义文件路径
 例如采集 Pod 内 `/tmp/logtest.log`：
 ```yaml
-        - env:
-            - name: envlog_ngtest
-              value: "/tmp/logtest.log"
+    - env:
+      - name: envlog_ngtest
+        value: "/tmp/logtest.log"
 ```
 该模式会尝试将容器内路径映射到宿主机路径（优先使用 volume mount，其次使用容器 overlay upperdir），并生成对应的 Filebeat `paths`。
 #### 启动服务
