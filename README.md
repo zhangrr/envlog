@@ -1,139 +1,115 @@
-EnvLog
-========
-## 🎉 项目介绍
-`EnvLog`是一个云原生容器日志采集工具。你可以使用它来收集`Docker`、`Containerd`的容器日志并发送到集中式日志管理系统中，例如`elasticsearch` `kafka` `redis`等。
+# EnvLog
 
-## ♻️ 版本兼容
+**云原生容器日志采集：像阿里云 SLS 一样，在 Deployment 里声明容器内文件路径，日志自动采集。**
 
-**Input**
+![EnvLog + OpenObserve 架构](docs/architecture.svg)
 
-| Service    | Version    |
-|------------|------------|
-| Docker     | 推荐 20.x ➕  |
-| Containerd | 推荐 1.2.x ➕ |
+## 为什么
 
-**Output**
+采集 stdout 谁都会，Loki、Filebeat 随便选。难的是采集**容器内的自定义文件**——应用把日志写到 `/var/log/app.log`，你不想改代码、不想加 sidecar、不想为每个应用写采集配置。
 
-| Service       | Version      |
-|---------------|--------------|
-| Elasticsearch | 推荐 7.10.x ➕  |
-| Kafka         | 推荐 2.x ➕     |
-| Redis         | 推荐 6.x ➕     |
+阿里云 SLS 能做到：在 Deployment 里声明路径，自动采集。但 SLS 按量计费，量一大账单疼。自己搭 ES 呢，堆内存、磁盘、分片调优，配起来更疼。
 
-## 🚀 快速开始
-### 软件最大优势
-#### 采集容器内自定义文件
-- 阿里的SLS有个最大的优势，可以在Deployment中宣告pod容器内的文件路径，然后就会自动采集。
-- Docker引擎可以很容易搜索pod路径，Containerd做起来比较费劲。
-- 但这也是最吸引人的特性，如果只采集stdout，那随便什么软件loki、filebeat都可以，就没什么吸引力。
-- 这个困扰了我很多年，终于在AI的加持下实现了：
+EnvLog 把这件事做回开源世界：
 
-例如我们要采集 Pod 内的文件 `/tmp/logtest.log`：
-```yaml
-    - env:
-      - name: envlog_ngtest
-        value: "/tmp/logtest.log"
-```
-该模式会尝试将容器内路径映射到宿主机路径（优先使用 volume mount，其次使用容器 overlay upperdir），并生成对应的 Filebeat `paths`。
-然后发往ES、Kafka比较好，本软件优化了ES的字段，去掉了多余的字段，也便于阅读。
-这也是本软件最大的特色！
+- **声明式**：业务 Pod 加一行 env，声明要采的文件（或 stdout），完事
+- **自动发现**：监听 Docker / containerd 事件，新 Pod、滚动更新自动跟随，采集器不用重启
+- **路径映射**：容器内路径自动映射到宿主机（volume mount 优先，overlay upperdir 兜底）——containerd 下这是最难啃的一块
+- **字段干净**：只保留 `message`、`index`、`k8s_deploy_name`、`k8s_node_name`、`k8s_pod`、`k8s_pod_namespace`
+- **自愈**：事件流断开自动重连 + 全量补扫，残留配置自动清理
 
-### 确定参数配置
-- LOG_PREFIX：日志前缀标识, 默认是envlog, 支持自定义
-- LOG_BASE_DIR：日志存储目录（挂载到EnvLog容器内的路径），默认 `/var/log/containers`，缺省不用动
-  - LOG_BASE_DIR 用来告诉 EnvLog “容器 stdout/stderr 日志文件在容器内哪个目录”，默认是 /var/log/containers。
-  - 用途：当业务 Pod 里配置 envlog_xxx=stdout/stderr 时，把日志文件名模式（如 pod_ns_container-*.log）拼到 LOG_BASE_DIR 下生成 Filebeat 的 paths 进行采集。
-- RUNTIME_TYPE：运行时类型，支持`docker` `containerd`，必选
-- LOGGING_OUTPUT：日志输出类型，支持主流的`kafka` `elasticsearch` `redis` `file`等
-- HOST_PATH_PREFIX：宿主机路径前缀（可选）。当采集容器内自定义文件路径时，用于将宿主机绝对路径映射为容器内可访问路径，例如挂载宿主机根目录到 `/host` 则设置为 `/host`。
+## 最佳拍档：OpenObserve
 
-**LOG_PREFIX 详细**
-```yaml
-            - name: LOG_PREFIX
-              value: envlog
+EnvLog 解决「采得到」，[OpenObserve](https://openobserve.ai) 解决「存得起、查得快」。两者是绝配：
+
+| | 阿里云 SLS | 自建 ES | EnvLog + OpenObserve |
+|---|---|---|---|
+| 声明式采容器内文件 | ✅ | ❌ 要自己配 | ✅ |
+| 存储成本 | 按量计费，贵 | 磁盘 + 堆内存，贵 | Parquet 落对象存储，约 ES 的 1/10 |
+| 部署复杂度 | 开通即用 | 集群调优，难配 | 两个单二进制，好配 |
+| 查询 UI | ✅ | Kibana | ✅ 自带 |
+
+对接零额外组件：OpenObserve 模拟了 Elasticsearch 7.17 的 bulk 接口，EnvLog 直接复用 Filebeat 的 elasticsearch output。`index` 字段即 stream 名，不带日期后缀，OpenObserve 自己按时间分区。
+
+### 1. 起 OpenObserve（单机 + OSS）
+
+```bash
+ZO_DATA_DIR=/opt/openobserve/data \
+ZO_LOCAL_MODE=true \
+ZO_LOCAL_MODE_STORAGE=s3 \
+ZO_META_STORE=sqlite \
+ZO_S3_PROVIDER=s3 \
+ZO_S3_SERVER_URL=https://<bucket>.oss-cn-hongkong-internal.aliyuncs.com \
+ZO_S3_REGION_NAME=oss-cn-hongkong \
+ZO_S3_BUCKET_NAME= \
+ZO_S3_BUCKET_PREFIX=openobserve/ \
+ZO_S3_ACCESS_KEY=<ak> ZO_S3_SECRET_KEY=<sk> \
+ZO_ROOT_USER_EMAIL=admin@example.com \
+ZO_ROOT_USER_PASSWORD=<password> \
+./openobserve
 ```
 
-**LOG_BASE_DIR 详细**
-```yaml
-            - name: LOG_BASE_DIR
-              value: "/var/log/containers"
-```
+> OSS 只认虚拟主机风格：bucket 写进域名，`ZO_S3_BUCKET_NAME` 留空（填了会在桶里再套一层桶名目录）。
 
-**RUNTIME_TYPE 详细**
-```yaml
-            - name: RUNTIME_TYPE
-              value: containerd
-```
+### 2. 部署 EnvLog
 
-**LOGGING_OUTPUT 详细配置**
+改 `deploy/kubernetes/envlog.yaml` 的镜像和输出，然后：
 
-- elasticsearch
-```yaml
-            - name: LOGGING_OUTPUT
-              value: elasticsearch
-            - name: ELASTICSEARCH_HOST
-              value: "192.168.1.190"
-            - name: ELASTICSEARCH_PORT
-              value: "9200"
-```
-- kafka
-```yaml
-            - name: LOGGING_OUTPUT
-              value: kafka
-            - name: KAFKA_BROKERS
-              value: 192.168.1.190:9092
-```
-- redis
-```yaml
-            - name: LOGGING_OUTPUT
-              value: redis
-            - name: REDIS_HOST
-              value: "192.168.1.190"
-            - name: REDIS_PORT
-              value: "6379"
-            - name: REDIS_PASSWORD
-              value: "redis@123."
-```
-- file
-```yaml
-            - name: LOGGING_OUTPUT
-              value: file
-            - name: FILE_PATH
-              value: "/tmp/filebeat"
-            - name: FILE_NAME
-              value: "filebeat"
-```
-
-### 启动服务 要根据自己的实际情况修改envlog.yaml，镜像、docker or containerd、ES
 ```bash
 kubectl apply -f ./deploy/kubernetes/envlog.yaml
 ```
 
-### 运行测试用例
-#### 前提条件
-需要为每个被收集的`Controller`/`Pod`中, 注入日志采集前缀标志`${LOG_PREFIX}_{xxx}`的环境变量, 前缀标识取决于 EnvLog 服务的环境变量 LOG_PREFIX, 默认情况下是 envlog.
+输出切到 OpenObserve 的 env：
+
 ```yaml
-        - env:
-            - name: envlog_default-nginx
-              value: stdout
+- name: LOGGING_OUTPUT
+  value: openobserve
+- name: OPENOBSERVE_HOST
+  value: "10.0.0.10"        # OpenObserve 地址
+- name: OPENOBSERVE_PORT
+  value: "5080"
+- name: OPENOBSERVE_ORG
+  value: "default"
+- name: OPENOBSERVE_USER
+  value: "admin@example.com"
+- name: OPENOBSERVE_PASSWORD
+  value: "your-password"    # 生产环境请走 Secret
 ```
 
-#### 采集容器内自定义文件路径
-例如采集 Pod 内 `/tmp/logtest.log`：
+### 3. 业务 Pod 声明采集
+
 ```yaml
-    - env:
-      - name: envlog_ngtest
-        value: "/tmp/logtest.log"
-```
-该模式会尝试将容器内路径映射到宿主机路径（优先使用 volume mount，其次使用容器 overlay upperdir），并生成对应的 Filebeat `paths`。
-#### 启动服务
-```bash
-kubectl apply -f ./deploy/kubernetes/nginx.yaml
+env:
+  - name: envlog_myapp              # envlog_<stream 名>
+    value: "/var/log/myapp/app.log" # 容器内文件路径，或 stdout / stderr
 ```
 
-然后去Elasticsearch的Stack Management，新建索引模式Create index pattern，选择：ngtest*，建立好
-再去Discover，选择ngtest*，就可以看到日志了
+打开 OpenObserve 的 Logs 页面，选 stream `myapp`，日志已经在那了。
 
-## 🎸 支持
-- 如果你觉得 EnvLog 还不错，可以通过 Star 来表示你的喜欢
+## 其他输出
 
+不止 OpenObserve，同一套声明可以发往各处：
+
+| 输出 | 关键 env |
+|---|---|
+| OpenObserve 1.x+ | `LOGGING_OUTPUT=openobserve` + `OPENOBSERVE_HOST/USER/PASSWORD` |
+| Elasticsearch 7.10+ | `LOGGING_OUTPUT=elasticsearch` + `ELASTICSEARCH_HOST/PORT` |
+| Kafka 2.x+ | `LOGGING_OUTPUT=kafka` + `KAFKA_BROKERS` |
+| Redis 6.x+ | `LOGGING_OUTPUT=redis` + `REDIS_HOST/PORT/PASSWORD` |
+| 文件 | `LOGGING_OUTPUT=file` + `FILE_PATH/FILE_NAME` |
+
+## 配置参考
+
+| env | 说明 | 默认 |
+|---|---|---|
+| `RUNTIME_TYPE` | `docker` / `containerd`（必选） | — |
+| `LOGGING_OUTPUT` | 输出类型（见上表） | — |
+| `LOG_PREFIX` | 采集声明的 env 前缀 | `envlog` |
+| `HOST_PATH_PREFIX` | 宿主机根目录在 EnvLog 容器内的挂载点 | `/host` |
+| `LOG_BASE_DIR` | stdout/stderr 日志目录 | `/var/log/containers` |
+
+运行时兼容：Docker 20.x+、containerd 1.2.x+。
+
+## 支持
+
+觉得 EnvLog 不错，点个 Star ⭐

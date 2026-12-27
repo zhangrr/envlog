@@ -177,6 +177,32 @@ func (f FilebeatPointer) RenderLogConfig(containerId string, container map[strin
 	return buf.String(), nil
 }
 
+// CleanStaleConfigs removes collect configs whose container no longer
+// exists. live holds the IDs of currently existing containers. Called after
+// a rescan so configs of containers deleted while the event stream was
+// down do not linger.
+func (f FilebeatPointer) CleanStaleConfigs(live map[string]bool) error {
+	confDir := f.GetConfHome()
+	names, err := ioutil.ReadDir(confDir)
+	if err != nil {
+		return err
+	}
+	for _, info := range names {
+		if !info.Mode().IsRegular() || !strings.HasSuffix(info.Name(), ".yml") {
+			continue
+		}
+		id := strings.TrimSuffix(info.Name(), ".yml")
+		if live[id] {
+			continue
+		}
+		logc.Infof(context.Background(), "removing stale log config %s", info.Name())
+		if err := os.Remove(filepath.Join(confDir, info.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // CleanConfigs 清理旧配置
 func (f FilebeatPointer) CleanConfigs() error {
 	confDir := f.GetConfHome()

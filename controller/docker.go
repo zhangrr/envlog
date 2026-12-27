@@ -7,8 +7,8 @@ import (
 	"github.com/docker/docker/api/types/events"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/zeromicro/go-zero/core/logc"
-	"io"
 	"strings"
+	"time"
 	"envlog/pkg/ctx"
 	"envlog/pkg/runtime"
 )
@@ -29,15 +29,23 @@ func (d *Docker) ProcessContainers() error {
 	defer d.ctx.Unlock()
 
 	d.watchEvent(d.f)
+	return d.scanContainers()
+}
+
+// scanContainers (re)generates collect configs for all existing containers.
+// Used at startup and after an event-stream reconnect.
+func (d *Docker) scanContainers() error {
 	containers, err := d.listContainers()
 	if err != nil {
 		return err
 	}
 
+	live := make(map[string]bool, len(containers))
 	for _, c := range containers {
 		if c.State == "removing" {
 			continue
 		}
+		live[c.ID] = true
 
 		if Exists(d.ctx, c.ID) {
 			continue
@@ -47,7 +55,7 @@ func (d *Docker) ProcessContainers() error {
 			logc.Errorf(context.Background(), fmt.Sprintf("Error processing container %s: %v", c.ID, err))
 		}
 	}
-	return nil
+	return d.ctx.FilebeatPointer.CleanStaleConfigs(live)
 }
 
 // listContainers retrieves the list of Docker containers.
@@ -106,24 +114,43 @@ func (d *Docker) processContainer(containerID string) error {
 	return NewCollectFile(d.ctx, fields)
 }
 
-// watchEvent listens for Docker events and processes them.
+// watchEvent listens for Docker events and processes them. If the event
+// stream drops, it reconnects with backoff and rescans all containers so
+// containers created while disconnected still get collect configs.
 func (d *Docker) watchEvent(filter filters.Args) {
-	options := types.EventsOptions{Filters: filter}
-	msgs, errs := d.ctx.DockerCli.Events(d.ctx.Context, options)
-
 	go func() {
-		logc.Infof(context.Background(), "Beginning to watch docker events")
+		backoff := time.Second
 		for {
-			select {
-			case msg := <-msgs:
-				if err := d.processEvent(msg); err != nil {
-					logc.Errorf(context.Background(), fmt.Sprintf("Error processing event: %v", err))
+			options := types.EventsOptions{Filters: filter}
+			msgs, errs := d.ctx.DockerCli.Events(d.ctx.Context, options)
+			logc.Infof(context.Background(), "Beginning to watch docker events")
+
+		loop:
+			for {
+				select {
+				case msg, ok := <-msgs:
+					if !ok {
+						break loop
+					}
+					backoff = time.Second
+					if err := d.processEvent(msg); err != nil {
+						logc.Errorf(context.Background(), fmt.Sprintf("Error processing event: %v", err))
+					}
+				case err := <-errs:
+					if err != nil {
+						logc.Errorf(context.Background(), fmt.Sprintf("Error in event stream: %v", err))
+					}
+					break loop
 				}
-			case err := <-errs:
-				logc.Errorf(context.Background(), fmt.Sprintf("Error in event stream: %v", err))
-				if err == io.EOF || err == io.ErrUnexpectedEOF {
-					return
-				}
+			}
+
+			logc.Errorf(context.Background(), "docker event stream closed, reconnecting in %v", backoff)
+			time.Sleep(backoff)
+			if backoff < 30*time.Second {
+				backoff *= 2
+			}
+			if err := d.scanContainers(); err != nil {
+				logc.Errorf(context.Background(), fmt.Sprintf("rescan after reconnect failed: %v", err))
 			}
 		}
 	}()

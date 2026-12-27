@@ -31,7 +31,7 @@ ${BIN}/cat >> $FILEBEAT_CONFIG << EOF
 processors:
 EOF
 
-if [ "$LOGGING_OUTPUT" = "elasticsearch" ]; then
+if [ "$LOGGING_OUTPUT" = "elasticsearch" ] || [ "$LOGGING_OUTPUT" = "openobserve" ]; then
 ${BIN}/cat >> $FILEBEAT_CONFIG << EOF
 - include_fields:
     fields: ["message","index","k8s_deploy_name","k8s_node_name","k8s_pod","k8s_pod_namespace"]
@@ -88,6 +88,30 @@ output.elasticsearch:
       - index: "%{[index]}-%{+yyy-MM.dd}"
         when.has_fields: ['index']
       - index: "${LOG_PREFIX:-envlog}-%{+yyy-MM.dd}"
+EOF
+}
+
+openobserve() {
+assert_not_empty "$OPENOBSERVE_HOST" "OPENOBSERVE_HOST required"
+assert_not_empty "$OPENOBSERVE_USER" "OPENOBSERVE_USER required"
+assert_not_empty "$OPENOBSERVE_PASSWORD" "OPENOBSERVE_PASSWORD required"
+
+base
+
+# OpenObserve emulates the Elasticsearch bulk API under /api/<org>/_bulk,
+# so the elasticsearch output works as-is. The index name becomes the
+# OpenObserve stream name; no date suffix, OpenObserve partitions by time.
+${BIN}/cat >> $FILEBEAT_CONFIG << EOF
+output.elasticsearch:
+    hosts: ["$OPENOBSERVE_HOST:${OPENOBSERVE_PORT:-5080}"]
+    protocol: ${OPENOBSERVE_SCHEME:-http}
+    username: "${OPENOBSERVE_USER}"
+    password: "${OPENOBSERVE_PASSWORD}"
+    path: "/api/${OPENOBSERVE_ORG:-default}/"
+    indices:
+      - index: "%{[index]}"
+        when.has_fields: ['index']
+      - index: "${LOG_PREFIX:-envlog}"
 EOF
 }
 
@@ -189,6 +213,8 @@ fi
 case "$LOGGING_OUTPUT" in
     elasticsearch)
         es;;
+    openobserve)
+        openobserve;;
     logstash)
         logstash;;
     file)

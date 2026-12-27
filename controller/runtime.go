@@ -105,6 +105,24 @@ func parseEnvConfigs(logPrefix string, envs map[string]string) map[string]*envCo
 	return out
 }
 
+// sanitizeStreamName normalizes an index/stream name to what Elasticsearch
+// indices and OpenObserve streams accept: lowercase letters, digits and
+// underscores. Anything else (uppercase, hyphens, dots...) is folded to
+// underscore so a declaration like envlog_My-App still lands in a valid
+// stream instead of being rejected by the backend.
+func sanitizeStreamName(name string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(name) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	return strings.Trim(b.String(), "_")
+}
+
 // NewCollectFile 创建Filebeat采集配置
 func NewCollectFile(ctx *ctx.Context, cf CollectFields) error {
 	id := cf.Id
@@ -116,9 +134,17 @@ func NewCollectFile(ctx *ctx.Context, cf CollectFields) error {
 	configs := parseEnvConfigs(ctx.LogPrefix, envsMap)
 
 	logConfigs := make([]logtypes.LogConfig, 0, len(configs))
-	for name, cfg := range configs {
+	for rawName, cfg := range configs {
 		if cfg == nil || cfg.Value == "" {
 			continue
+		}
+		name := sanitizeStreamName(rawName)
+		if name == "" {
+			logc.Errorf(context.Background(), "skip log config with invalid name %q, container=%s", rawName, id)
+			continue
+		}
+		if name != rawName {
+			logc.Infof(context.Background(), "log stream name %q normalized to %q, container=%s", rawName, name, id)
 		}
 
 		tags := map[string]string{

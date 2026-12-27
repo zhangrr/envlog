@@ -11,8 +11,8 @@ import (
 	"github.com/containerd/containerd/namespaces"
 	typeurl "github.com/containerd/typeurl/v2"
 	"github.com/zeromicro/go-zero/core/logc"
-	"io"
 	"strings"
+	"time"
 	"envlog/pkg/ctx"
 	"envlog/pkg/runtime"
 )
@@ -34,19 +34,28 @@ func (c *Containerd) ProcessContainers() error {
 	containerCtx := namespaces.WithNamespace(c.ctx.Context, "k8s.io")
 	c.watchEvent(c.ctx, containerCtx)
 
+	return c.scanContainers(containerCtx)
+}
+
+// scanContainers (re)generates collect configs for all existing containers.
+// Used at startup and after an event-stream reconnect, so containers created
+// while the subscription was down are not missed.
+func (c *Containerd) scanContainers(containerCtx context.Context) error {
 	containers, err := c.ctx.ContainerdCli.Containers(containerCtx)
 	if err != nil {
 		logc.Errorf(context.Background(), fmt.Sprintf("get containers failed, %s", err.Error()))
 		return err
 	}
 
+	live := make(map[string]bool, len(containers))
 	for _, container := range containers {
+		live[container.ID()] = true
 		if err := c.processContainer(containerCtx, container); err != nil {
 			logc.Errorf(context.Background(), "process container failed: %v", err)
 		}
 	}
 
-	return nil
+	return c.ctx.FilebeatPointer.CleanStaleConfigs(live)
 }
 
 func (c *Containerd) processContainer(containerCtx context.Context, container containerd.Container) error {
@@ -76,23 +85,41 @@ func (c *Containerd) processContainer(containerCtx context.Context, container co
 }
 
 func (c *Containerd) watchEvent(ctx *ctx.Context, containerCtx context.Context) {
-	msgs, errs := c.ctx.ContainerdCli.EventService().Subscribe(containerCtx, "")
-
 	go func() {
-		defer logc.Info(context.Background(), "finish to watch containerd event")
-		logc.Infof(context.Background(), "begin to watch containerd event")
-
+		backoff := time.Second
 		for {
-			select {
-			case msg := <-msgs:
-				if err := c.processEvent(ctx, containerCtx, msg); err != nil {
-					logc.Errorf(context.Background(), "process event failed: %v", err)
+			msgs, errs := c.ctx.ContainerdCli.EventService().Subscribe(containerCtx, "")
+			logc.Infof(context.Background(), "begin to watch containerd event")
+
+		loop:
+			for {
+				select {
+				case msg, ok := <-msgs:
+					if !ok {
+						break loop
+					}
+					backoff = time.Second
+					if err := c.processEvent(ctx, containerCtx, msg); err != nil {
+						logc.Errorf(context.Background(), "process event failed: %v", err)
+					}
+				case err := <-errs:
+					if err != nil {
+						logc.Errorf(context.Background(), "event subscription error: %v", err)
+					}
+					break loop
 				}
-			case err := <-errs:
-				if err == io.EOF || err == io.ErrUnexpectedEOF {
-					return
-				}
-				logc.Errorf(context.Background(), "event subscription error: %v", err)
+			}
+
+			// Subscription dropped (containerd restart, socket hiccup...).
+			// Reconnect with backoff, then rescan so containers created
+			// while we were disconnected still get collect configs.
+			logc.Errorf(context.Background(), "containerd event stream closed, reconnecting in %v", backoff)
+			time.Sleep(backoff)
+			if backoff < 30*time.Second {
+				backoff *= 2
+			}
+			if err := c.scanContainers(containerCtx); err != nil {
+				logc.Errorf(context.Background(), "rescan after reconnect failed: %v", err)
 			}
 		}
 	}()
