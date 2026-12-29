@@ -3,21 +3,17 @@ package main
 import (
 	"context"
 	"flag"
-	"github.com/zeromicro/go-zero/core/logc"
 	"os"
+
 	"envlog/log"
+
+	"github.com/zeromicro/go-zero/core/logc"
 )
 
 func main() {
 	// Command-line flags
 	template := flag.String("template", "", "Template filepath for fluentd or filebeat.")
 	flag.Parse()
-
-	// Set default Docker API version if not set
-	if err := setDefaultDockerAPIVersion(); err != nil {
-		logc.Errorf(context.Background(), err.Error())
-		return
-	}
 
 	// Validate runtime type
 	if os.Getenv("RUNTIME_TYPE") == "" {
@@ -31,16 +27,10 @@ func main() {
 
 	// Run log processing
 	if err := log.Run(*template, getLogPrefix(), getBaseDir()); err != nil {
-		logc.Errorf(context.Background(), err.Error())
+		logc.Errorf(context.Background(), "%v", err)
+		// Non-zero so kubelet restarts the pod and the status shows the failure.
+		os.Exit(1)
 	}
-}
-
-// setDefaultDockerAPIVersion sets the default Docker API version if not already set.
-func setDefaultDockerAPIVersion() error {
-	if os.Getenv("DOCKER_API_VERSION") == "" {
-		return os.Setenv("DOCKER_API_VERSION", "1.24")
-	}
-	return nil
 }
 
 // getLogPrefix retrieves the log prefix from the environment or defaults to "envlog".

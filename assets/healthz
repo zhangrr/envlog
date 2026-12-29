@@ -1,10 +1,5 @@
 #!/bin/sh
-#
-
-point=$(ps aux | grep -v grep | grep point)
-
-if [ -z "point" ]; then
-    exit 1
-else
-    exit 0
-fi
+# Healthy when both envlog and filebeat processes are alive.
+grep -qx envlog /proc/[0-9]*/comm 2>/dev/null || exit 1
+grep -qx filebeat /proc/[0-9]*/comm 2>/dev/null || exit 1
+exit 0

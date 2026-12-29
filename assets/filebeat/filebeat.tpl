@@ -3,7 +3,7 @@
   enabled: true
   paths:
 {{ range .Paths }}
-    - {{ . }}
+    - {{ yamlQuote . }}
 {{ end }}
   exclude_files: ['\.gz$']
   scan_frequency: 10s
@@ -11,10 +11,10 @@
   fields_under_root: true
   fields:
       {{range $key, $value := .Tags}}
-      {{ $key }}: {{ $value }}
+      {{ yamlQuote $key }}: {{ yamlQuote $value }}
       {{end}}
       {{range $key, $value := $.container}}
-      {{ $key }}: {{ $value }}
+      {{ yamlQuote $key }}: {{ yamlQuote $value }}
       {{end}}
   tail_files: false
   close_inactive: 2h

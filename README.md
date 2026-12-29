@@ -107,8 +107,12 @@ env:
 | `LOG_PREFIX` | 采集声明的 env 前缀 | `envlog` |
 | `HOST_PATH_PREFIX` | 宿主机根目录在 EnvLog 容器内的挂载点 | `/host` |
 | `LOG_BASE_DIR` | stdout/stderr 日志目录 | `/var/log/containers` |
+| `CONTAINERD_SOCK_PATH` | containerd socket 路径 | `/run/containerd/containerd.sock` |
+| `DOCKER_CONTAINERD_NAMESPACE` | dockerd 使用的 containerd 命名空间（仅 docker 模式） | `moby` |
 
 运行时兼容：Docker 20.x+、containerd 1.2.x+。
+
+Docker 29 起新装默认使用 containerd 镜像存储，`docker inspect` 不再给出容器可写层路径。docker 模式下，如果采集的文件不在挂载卷里，EnvLog 会通过 containerd.sock 查找可写层，所以 docker 模式也要挂载 containerd.sock（`deploy/kubernetes/envlog.yaml` 已挂载）。
 
 ## 支持
 

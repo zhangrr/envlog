@@ -3,48 +3,65 @@ package controller
 import (
 	"context"
 	"fmt"
-	"github.com/zeromicro/go-zero/core/logc"
-	"io/ioutil"
-	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+
 	logtypes "envlog/log/config"
 	"envlog/pkg/ctx"
 	"envlog/pkg/runtime"
+
+	"github.com/zeromicro/go-zero/core/logc"
 )
 
 type InterRuntime interface {
-	ProcessContainers() error
+	// Run watches the runtime and keeps collect configs in sync until ctx
+	// is cancelled.
+	Run(ctx context.Context)
 }
 
 // Collect 判断是否需要收集日志
 func Collect(env []string, logPrefix string) bool {
 	prefix := logPrefix + "_"
-	var exist bool
 	for _, e := range env {
 		if strings.HasPrefix(e, prefix) {
-			exist = true
+			return true
 		}
 	}
+	return false
+}
 
-	return exist
+// filterLogEnvs 返回以 <logPrefix>_ 开头的 env
+func filterLogEnvs(env []string, logPrefix string) []string {
+	prefix := logPrefix + "_"
+	var out []string
+	for _, e := range env {
+		if strings.HasPrefix(e, prefix) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// stdoutLogPattern 返回 /var/log/containers 下该容器 stdout 日志的文件名 glob
+func stdoutLogPattern(labels map[string]string) string {
+	return fmt.Sprintf("%s_%s_%s-*.log",
+		labels[runtime.KubernetesPodName],
+		labels[runtime.KubernetesContainerNamespace],
+		labels[runtime.KubernetesContainerName])
 }
 
 // Exists 判断采集容器日志的配置是否存在
 func Exists(ctx *ctx.Context, containId string) bool {
-	if _, err := os.Stat(ctx.FilebeatPointer.GetConfPath(containId)); os.IsNotExist(err) {
-		return false
-	}
-	return true
+	return ctx.FilebeatPointer.ConfigExists(containId)
 }
 
-// DelContainerLogFile 销毁采集容器日志文件
+// DelContainerLogFile 销毁采集容器日志文件（幂等）
 func DelContainerLogFile(ctx *ctx.Context, id string) error {
-	logc.Infof(context.Background(), "Try removing log config %s", id)
-	if err := os.Remove(ctx.FilebeatPointer.GetConfPath(id)); err != nil {
-		return fmt.Errorf("removing %s log config failure, err: %s", id, err.Error())
+	logc.Infof(context.Background(), "removing log config %s", id)
+	if err := ctx.FilebeatPointer.RemoveConfig(id); err != nil {
+		return fmt.Errorf("remove log config %s: %w", id, err)
 	}
-
 	return nil
 }
 
@@ -55,6 +72,13 @@ type CollectFields struct {
 	LogPath  string
 	Mounts   []runtime.Mount
 	UpperDir string
+}
+
+// envItemSuffixes are the recognised <prefix>_<name>_<suffix> item keys.
+// Any other trailing segment is part of the stream name, so envlog_my_app
+// declares stream "my_app".
+var envItemSuffixes = map[string]bool{
+	"tags": true,
 }
 
 type envConfig struct {
@@ -74,7 +98,7 @@ func parseEnvConfigs(logPrefix string, envs map[string]string) map[string]*envCo
 
 		configName := key
 		itemKey := ""
-		if idx := strings.LastIndexByte(key, '_'); idx >= 0 && idx < len(key)-1 {
+		if idx := strings.LastIndexByte(key, '_'); idx > 0 && envItemSuffixes[key[idx+1:]] {
 			configName = key[:idx]
 			itemKey = key[idx+1:]
 		}
@@ -92,14 +116,13 @@ func parseEnvConfigs(logPrefix string, envs map[string]string) map[string]*envCo
 		case "":
 			cfg.Value = val
 		case "tags":
+			// tags can be declared as k=v or bare k (value = k).
 			tagKV := strings.SplitN(val, "=", 2)
 			if len(tagKV) == 2 && tagKV[0] != "" && tagKV[1] != "" {
 				cfg.Tags[tagKV[0]] = tagKV[1]
 			} else if len(tagKV) == 1 && tagKV[0] != "" {
 				cfg.Tags[tagKV[0]] = tagKV[0]
 			}
-		default:
-			// ignore other suffixes for now
 		}
 	}
 	return out
@@ -170,7 +193,7 @@ func NewCollectFile(ctx *ctx.Context, cf CollectFields) error {
 		case strings.HasPrefix(cfg.Value, "/"):
 			hostPath, err := runtime.MapPathInContainerToHostPath(cfg.Value, cf.Mounts, cf.UpperDir)
 			if err != nil {
-				logc.Errorf(context.Background(), fmt.Sprintf("MapPathInContainerToHostPath failed, container=%s path=%s err=%v", id, cfg.Value, err))
+				logc.Errorf(context.Background(), "MapPathInContainerToHostPath failed, container=%s path=%s err=%v", id, cfg.Value, err)
 				continue
 			}
 			pth := runtime.ApplyHostPathPrefix(ctx.HostPathPrefix, hostPath)
@@ -188,19 +211,23 @@ func NewCollectFile(ctx *ctx.Context, cf CollectFields) error {
 	if len(logConfigs) == 0 {
 		return nil
 	}
+	// Map iteration is random; sort so the rendered file is stable and an
+	// unchanged container does not cause a filebeat input reload on resync.
+	sort.Slice(logConfigs, func(i, j int) bool { return logConfigs[i].Name < logConfigs[j].Name })
 
 	//生成 filebeat 采集配置
 	logConfig, err := ctx.FilebeatPointer.RenderLogConfig(id, containerTags, logConfigs)
 	if err != nil {
-		return fmt.Errorf("RenderLogConfig failed, err: %s", err.Error())
+		return fmt.Errorf("render log config %s: %w", id, err)
 	}
 
-	//TODO validate config before save
-	logc.Infof(context.Background(), fmt.Sprintf("Write Log config, path: %s", ctx.FilebeatPointer.GetConfPath(id)))
-	if err = ioutil.WriteFile(ctx.FilebeatPointer.GetConfPath(id), []byte(logConfig), os.FileMode(0644)); err != nil {
-		return fmt.Errorf("WriteFile failed, err: %s", err.Error())
+	changed, err := ctx.FilebeatPointer.WriteConfig(id, []byte(logConfig))
+	if err != nil {
+		return fmt.Errorf("write log config %s: %w", id, err)
 	}
-
+	if changed {
+		logc.Infof(context.Background(), "wrote log config %s", ctx.FilebeatPointer.GetConfPath(id))
+	}
 	return nil
 }
 

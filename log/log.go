@@ -2,19 +2,28 @@ package log
 
 import (
 	"context"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/zeromicro/go-zero/core/logc"
-	"io/ioutil"
+	"encoding/json"
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
 	"text/template"
+	"time"
+
 	"envlog/controller"
 	"envlog/pkg/ctx"
 	"envlog/pkg/provider"
+
+	"github.com/docker/docker/api/types/filters"
+	"github.com/zeromicro/go-zero/core/logc"
 )
 
-// Run starts the log pilot.
+// filebeatStopTimeout must stay below the pod's terminationGracePeriodSeconds
+// (30s in deploy/kubernetes/envlog.yaml) so filebeat is not SIGKILLed by
+// kubelet while it is still flushing.
+const filebeatStopTimeout = 20 * time.Second
+
+// Run starts envlog and blocks until SIGINT/SIGTERM or a fatal error.
 func Run(tmplPath, logPrefix, baseDir string) error {
 	tmpl, err := loadTemplate(tmplPath)
 	if err != nil {
@@ -26,18 +35,38 @@ func Run(tmplPath, logPrefix, baseDir string) error {
 	return startWorker(c)
 }
 
+// templateFuncs are available to the filebeat input template.
+var templateFuncs = template.FuncMap{
+	// yamlQuote renders s as a double-quoted YAML scalar, so values like
+	// "on", "true" or "123" stay strings and ':' or '#' do not break YAML.
+	// A JSON string is a valid YAML double-quoted scalar.
+	"yamlQuote": func(s string) string {
+		b, _ := json.Marshal(s)
+		return string(b)
+	},
+}
+
 // loadTemplate reads and parses the template file.
 func loadTemplate(path string) (*template.Template, error) {
-	data, err := ioutil.ReadFile(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	return template.New("watchalert").Parse(string(data))
+	return template.New("envlog").Funcs(templateFuncs).Parse(string(data))
 }
 
-// startWorker initiates the worker process.
+// startWorker runs filebeat and the runtime controller until shutdown.
 func startWorker(c *ctx.Context) error {
+	root, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	c.Context = root
+
 	if err := c.FilebeatPointer.CleanConfigs(); err != nil {
+		return err
+	}
+
+	rt, err := newRuntime(c)
+	if err != nil {
 		return err
 	}
 
@@ -45,36 +74,43 @@ func startWorker(c *ctx.Context) error {
 		return err
 	}
 
-	if err := processContainers(c); err != nil {
-		return err
+	ctrlDone := make(chan struct{})
+	go func() {
+		defer close(ctrlDone)
+		rt.Run(root)
+	}()
+
+	var runErr error
+	select {
+	case <-root.Done():
+		logc.Infof(context.Background(), "received shutdown signal")
+	case err := <-c.FilebeatPointer.Failed():
+		runErr = fmt.Errorf("filebeat supervisor gave up: %w", err)
+		stop()
 	}
 
-	waitForShutdown()
-	logc.Infof(context.Background(), "Program Stop Successful!!!")
-	return nil
+	// Configs are written atomically, so there is no need to wait for the
+	// controller before stopping filebeat; wait briefly only for clean logs.
+	c.FilebeatPointer.Stop(filebeatStopTimeout)
+	select {
+	case <-ctrlDone:
+	case <-time.After(time.Second):
+	}
+
+	logc.Infof(context.Background(), "envlog stopped")
+	return runErr
 }
 
-// processContainers handles container processing based on the runtime type.
-func processContainers(c *ctx.Context) error {
-	switch os.Getenv("RUNTIME_TYPE") {
+// newRuntime builds the controller for RUNTIME_TYPE.
+func newRuntime(c *ctx.Context) (controller.InterRuntime, error) {
+	switch rt := os.Getenv("RUNTIME_TYPE"); rt {
 	case "docker":
-		logc.Infof(context.Background(), "Processing Docker runtime")
 		filter := filters.NewArgs()
 		filter.Add("type", "container")
-		dockerController := controller.NewDockerInterface(c, filter)
-		return dockerController.ProcessContainers()
+		return controller.NewDockerInterface(c, filter), nil
 	case "containerd":
-		logc.Infof(context.Background(), "Processing container runtime")
-		containerController := controller.NewContainerInterface(c)
-		return containerController.ProcessContainers()
+		return controller.NewContainerInterface(c), nil
 	default:
-		return nil
+		return nil, fmt.Errorf("unsupported RUNTIME_TYPE %q, want docker or containerd", rt)
 	}
-}
-
-// waitForShutdown listens for OS signals to gracefully shut down the program.
-func waitForShutdown() {
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
 }

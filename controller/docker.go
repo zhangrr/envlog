@@ -3,41 +3,64 @@ package controller
 import (
 	"context"
 	"fmt"
-	"github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/events"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/zeromicro/go-zero/core/logc"
 	"strings"
 	"time"
+
 	"envlog/pkg/ctx"
 	"envlog/pkg/runtime"
+
+	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/events"
+	"github.com/docker/docker/api/types/filters"
+	"github.com/docker/docker/client"
+	"github.com/zeromicro/go-zero/core/logc"
 )
 
 type Docker struct {
 	ctx *ctx.Context
 	f   filters.Args
+	// moby resolves the writable layer via containerd when dockerd uses the
+	// containerd image store. nil disables that fallback.
+	moby *runtime.MobyUpperDir
 }
 
 // NewDockerInterface creates a new Docker interface.
 func NewDockerInterface(ctx *ctx.Context, f filters.Args) InterRuntime {
-	return &Docker{ctx: ctx, f: f}
+	return &Docker{ctx: ctx, f: f, moby: runtime.NewMobyUpperDir()}
 }
 
-// ProcessContainers processes the Docker containers and logs.
-func (d *Docker) ProcessContainers() error {
-	d.ctx.Lock()
-	defer d.ctx.Unlock()
-
-	d.watchEvent(d.f)
-	return d.scanContainers()
+// Run watches docker until ctx is cancelled.
+func (d *Docker) Run(ctx context.Context) {
+	if d.moby != nil {
+		defer d.moby.Close()
+	}
+	runLoop[events.Message](ctx, "docker", d, defaultLoopConfig())
 }
 
-// scanContainers (re)generates collect configs for all existing containers.
-// Used at startup and after an event-stream reconnect.
-func (d *Docker) scanContainers() error {
-	containers, err := d.listContainers()
+func (d *Docker) Subscribe(ctx context.Context) (<-chan events.Message, <-chan error) {
+	// client.Events blocks until dockerd sends the response headers. Bound
+	// that phase with rpcTimeout so a hung dockerd cannot stall the loop; on
+	// timeout the stream ends with a ctx error and runLoop reconnects. The
+	// stream itself must not have a deadline, so the timer is stopped once
+	// Events returns. sctx is released when runLoop cancels ctx.
+	sctx, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(rpcTimeout, cancel)
+	msgs, errs := d.ctx.DockerCli.Events(sctx, types.EventsOptions{Filters: d.f})
+	timer.Stop()
+	return msgs, errs
+}
+
+// Scan (re)generates collect configs for all existing containers and removes
+// configs of containers that are gone.
+func (d *Docker) Scan(ctx context.Context) error {
+	cctx, cancel := rpcCtx(ctx)
+	// All: stopped-but-not-removed containers may still have unshipped log
+	// lines, keep their configs until the container is destroyed.
+	containers, err := d.ctx.DockerCli.ContainerList(cctx, container.ListOptions{All: true})
+	cancel()
 	if err != nil {
-		return err
+		return fmt.Errorf("list containers: %w", err)
 	}
 
 	live := make(map[string]bool, len(containers))
@@ -46,49 +69,26 @@ func (d *Docker) scanContainers() error {
 			continue
 		}
 		live[c.ID] = true
-
-		if Exists(d.ctx, c.ID) {
-			continue
-		}
-
-		if err := d.processContainer(c.ID); err != nil {
-			logc.Errorf(context.Background(), fmt.Sprintf("Error processing container %s: %v", c.ID, err))
+		if err := d.processContainer(ctx, c.ID); err != nil {
+			logc.Errorf(ctx, "process container %s failed: %v", c.ID, err)
 		}
 	}
 	return d.ctx.FilebeatPointer.CleanStaleConfigs(live)
 }
 
-// listContainers retrieves the list of Docker containers.
-func (d *Docker) listContainers() ([]types.Container, error) {
-	opts := types.ContainerListOptions{}
-	containers, err := d.ctx.DockerCli.ContainerList(d.ctx, opts)
-	if err != nil {
-		logc.Errorf(context.Background(), fmt.Sprintf("Failed to list containers: %s", err.Error()))
-		return nil, err
-	}
-	return containers, nil
-}
-
 // processContainer inspects and processes an individual container.
-func (d *Docker) processContainer(containerID string) error {
-	containerJSON, err := d.ctx.DockerCli.ContainerInspect(d.ctx, containerID)
+func (d *Docker) processContainer(ctx context.Context, containerID string) error {
+	cctx, cancel := rpcCtx(ctx)
+	containerJSON, err := d.ctx.DockerCli.ContainerInspect(cctx, containerID)
+	cancel()
 	if err != nil {
-		logc.Errorf(context.Background(), fmt.Sprintf("Failed to inspect container %s: %v", containerID, err))
-		return err
-	}
-
-	if !Collect(containerJSON.Config.Env, d.ctx.LogPrefix) {
-		return nil
-	}
-
-	// 符合条件的 Env
-	var logEnvs []string
-	prefix := d.ctx.LogPrefix + "_"
-	for _, envVar := range containerJSON.Config.Env {
-		// LogPrefix: aliyun_logs_tencent-prod-hermione=stdout ,envVar: aliyun_logs
-		if strings.HasPrefix(envVar, prefix) {
-			logEnvs = append(logEnvs, envVar)
+		if client.IsErrNotFound(err) {
+			return nil
 		}
+		return fmt.Errorf("inspect container %s: %w", containerID, err)
+	}
+	if containerJSON.Config == nil || !Collect(containerJSON.Config.Env, d.ctx.LogPrefix) {
+		return nil
 	}
 
 	mounts := make([]runtime.Mount, 0, len(containerJSON.Mounts))
@@ -102,89 +102,61 @@ func (d *Docker) processContainer(containerID string) error {
 	if containerJSON.GraphDriver.Data != nil {
 		upperDir = containerJSON.GraphDriver.Data["UpperDir"]
 	}
+	logEnvs := filterLogEnvs(containerJSON.Config.Env, d.ctx.LogPrefix)
+	// containerd image store (Docker 29 default): no GraphDriver data. Only
+	// ask containerd when a log path is not on a mount and needs the layer.
+	if upperDir == "" && d.moby != nil && needsUpperDir(logEnvs, mounts) {
+		upperDir, err = d.moby.Resolve(ctx, containerJSON.Driver, containerJSON.ID)
+		if err != nil {
+			logc.Errorf(ctx, "resolve writable layer via containerd failed, container=%s snapshotter=%s: %v",
+				containerJSON.ID, containerJSON.Driver, err)
+		}
+	}
 
+	labels := containerJSON.Config.Labels
 	fields := CollectFields{
 		Id:       containerJSON.ID,
 		Env:      logEnvs,
-		Labels:   containerJSON.Config.Labels,
-		LogPath:  fmt.Sprintf("%s_%s_%s-*.log", containerJSON.Config.Labels[runtime.KubernetesPodName], containerJSON.Config.Labels[runtime.KubernetesContainerNamespace], containerJSON.Config.Labels[runtime.KubernetesContainerName]),
+		Labels:   labels,
+		LogPath:  stdoutLogPattern(labels),
 		Mounts:   mounts,
 		UpperDir: upperDir,
 	}
 	return NewCollectFile(d.ctx, fields)
 }
 
-// watchEvent listens for Docker events and processes them. If the event
-// stream drops, it reconnects with backoff and rescans all containers so
-// containers created while disconnected still get collect configs.
-func (d *Docker) watchEvent(filter filters.Args) {
-	go func() {
-		backoff := time.Second
-		for {
-			options := types.EventsOptions{Filters: filter}
-			msgs, errs := d.ctx.DockerCli.Events(d.ctx.Context, options)
-			logc.Infof(context.Background(), "Beginning to watch docker events")
-
-		loop:
-			for {
-				select {
-				case msg, ok := <-msgs:
-					if !ok {
-						break loop
-					}
-					backoff = time.Second
-					if err := d.processEvent(msg); err != nil {
-						logc.Errorf(context.Background(), fmt.Sprintf("Error processing event: %v", err))
-					}
-				case err := <-errs:
-					if err != nil {
-						logc.Errorf(context.Background(), fmt.Sprintf("Error in event stream: %v", err))
-					}
-					break loop
-				}
-			}
-
-			logc.Errorf(context.Background(), "docker event stream closed, reconnecting in %v", backoff)
-			time.Sleep(backoff)
-			if backoff < 30*time.Second {
-				backoff *= 2
-			}
-			if err := d.scanContainers(); err != nil {
-				logc.Errorf(context.Background(), fmt.Sprintf("rescan after reconnect failed: %v", err))
+// needsUpperDir reports whether any absolute log path in envs is not
+// covered by a mount and therefore lives in the container's writable layer.
+func needsUpperDir(envs []string, mounts []runtime.Mount) bool {
+	for _, v := range getLogEnvs(envs) {
+		if strings.HasPrefix(v, "/") {
+			if _, err := runtime.MapPathInContainerToHostPath(v, mounts, ""); err != nil {
+				return true
 			}
 		}
-	}()
+	}
+	return false
 }
 
-// processEvent handles Docker events for containers.
-func (d *Docker) processEvent(msg events.Message) error {
+// Handle applies a docker container event.
+func (d *Docker) Handle(ctx context.Context, msg events.Message) error {
 	containerID := msg.Actor.ID
+	if containerID == "" {
+		return nil
+	}
 	switch msg.Action {
 	case "start", "restart":
-		return d.handleStartRestartEvent(containerID)
-	case "destroy", "die":
-		return d.handleDestroyDieEvent(containerID)
+		return d.processContainer(ctx, containerID)
+	case "destroy":
+		// Only on destroy, not die: removing the input on die stops the
+		// harvester before it reaches EOF and drops the last lines, which
+		// are usually the crash stack.
+		if !Exists(d.ctx, containerID) {
+			return nil
+		}
+		logc.Infof(ctx, "process container destroy event: %s", containerID)
+		return DelContainerLogFile(d.ctx, containerID)
 	default:
 		return nil
 	}
-}
-
-// handleStartRestartEvent processes container start/restart events.
-func (d *Docker) handleStartRestartEvent(containerID string) error {
-	logc.Debugf(context.Background(), "Processing container start/restart event: %s", containerID)
-	if Exists(d.ctx, containerID) {
-		logc.Debugf(context.Background(), "Container %s already exists, skipping", containerID)
-		return nil
-	}
-	return d.processContainer(containerID)
-}
-
-// handleDestroyDieEvent processes container destroy/die events.
-func (d *Docker) handleDestroyDieEvent(containerID string) error {
-	if !Exists(d.ctx, containerID) {
-		return nil
-	}
-
-	logc.Debugf(context.Background(), "Processing container destroy event: %s", containerID)
-	return DelContainerLogFile(d.ctx, containerID)
 }

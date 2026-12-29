@@ -16,6 +16,8 @@ spec:
         k8s-app: envlog
         kubernetes.io/cluster-service: "true"
     spec:
+      # envlog gives filebeat 20s to flush on SIGTERM; keep this above that.
+      terminationGracePeriodSeconds: 30
       containers:
         - name: envlog
           image: xxx.xxx.xxx/envlog:latest

@@ -47,6 +47,15 @@ fi
 
 ${BIN}/cat >> $FILEBEAT_CONFIG << EOF
 
+# Registry (read offsets) must survive pod restarts, otherwise every file is
+# re-read from the start (tail_files: false). /var/lib/filebeat is a hostPath
+# in deploy/kubernetes/envlog.yaml.
+path.data: ${FILEBEAT_DATA_DIR:-/var/lib/filebeat}
+
+# On SIGTERM, wait for in-flight events to be acked before exiting.
+# Keep below envlog's 20s filebeat stop timeout.
+filebeat.shutdown_timeout: ${FILEBEAT_SHUTDOWN_TIMEOUT:-15s}
+
 filebeat.config:
     modules:
       path: ${PATH}/modules.d/*.yml
